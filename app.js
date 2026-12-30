@@ -111,48 +111,93 @@ function siguiente(s,rep){
  return iso(new Date(y,M,d===new Date(y,m,0).getDate()?u:Math.min(d,u)));
 }
 
-/* ---------- reportes: devuelven [título, encabezados, filas] ---------- */
-function antiguedad(){
- const col=d=>!d.vence?5:dias(d.vence)>=0?0:dias(d.vence)>=-30?1:dias(d.vence)>=-60?2:dias(d.vence)>=-90?3:4,m={};
- for(const d of DB.documentos.filter(d=>pendiente(d)&&d.monto!=null)){const x=m[nom(d.tercero_id)]??=[0,0,0,0,0,0];x[col(d)]+=cent(saldo(d))}
- const f=Object.entries(m).map(([n,a])=>[n,...a.map(v=>v/100),a.reduce((s,v)=>s+v,0)/100]);
- return["Antigüedad de saldos por pagar",["Proveedor","Por vencer","1-30 días","31-60","61-90","Más de 90","Sin fecha","Total"],conTotal(f,1)];
+/* ---------- reportes ---------- */
+document.head.insertAdjacentHTML("beforeend",`<style>
+.rep{table-layout:auto}.rep th:not(:first-child){text-align:right}.rep td,.rep th{padding:8px 5px}
+.falta{color:#b42318;font-weight:700}.ok{color:#1b5e3a;font-weight:700}
+@media(max-width:600px){.rep{font-size:12px}.rep td,.rep th{padding:6px 2px}}
+</style>`);
+const VISTAS={saldos:"¿Cuánto falta?",pagos:"Pagos hechos",fechas:"Cuándo pagar",meses:"Gasto por mes",actividad:"Actividad"};
+const AGRUPAR={vehiculo_id:"Placa",tercero_id:"Proveedor",cuenta_id:"Tipo de gasto",empresa_id:"Empresa"};
+Object.assign(F,{rep:"saldos",por:"vehiculo_id",empresa:"",solo:"todo"});
+const estadoGrupo=(pag,falta,sinMonto)=>falta>0?(pag>0?"Abonado":"Sin pagos"):sinMonto?"Falta el monto":"Pagado";
+/* documentos vigentes; en todos los cuadros: Total = Pagado + Falta */
+function grupos(){
+ const m=new Map();
+ for(const d of DB.documentos.filter(d=>vivo(d)&&(!F.empresa||d.empresa_id===F.empresa))){
+  const k=nom(d[F.por])||"Sin "+AGRUPAR[F.por].toLowerCase();
+  if(!m.has(k))m.set(k,[]);m.get(k).push(d);
+ }
+ return[...m].map(([nombre,docs])=>{const con=docs.filter(d=>d.monto!=null);
+  return{nombre,docs,total:suma(con,d=>d.monto),pagado:suma(con,pagado),falta:suma(con,saldo),sinMonto:docs.length-con.length}})
+  .filter(g=>F.solo==="todo"||g.falta>0||g.sinMonto).sort((a,b)=>a.nombre.localeCompare(b.nombre));
 }
-function porCuenta(){
+/* cada informe devuelve [título, encabezados, filas] para la descarga a Excel */
+function saldos(){
+ const f=[];for(const g of grupos())for(const d of g.docs){if(F.solo!=="todo"&&!pendiente(d))continue;
+  f.push([g.nombre,cxp(d.numero),nom(d.empresa_id),nom(d.tercero_id),d.concepto,d.referencia,d.monto==null?"Falta el monto":Number(d.monto),pagado(d),d.monto==null?"":saldo(d),fecha(d.vence)])}
+ return["Saldos",[AGRUPAR[F.por],"Documento","Empresa","Proveedor","Concepto","Referencia","Total","Pagado","Falta por pagar","Fecha límite"],f];
+}
+const pagosDelPeriodo=()=>DB.pagos.filter(p=>!p.anulado&&p.fecha>=F.desde&&p.fecha<=F.hasta).sort((a,b)=>b.fecha.localeCompare(a.fecha))
+ .map(p=>({p,d:DB.documentos.find(x=>x.id===p.documento_id)}));
+function pagos(){
+ return["Pagos hechos",["Fecha","Placa","Proveedor","Concepto","Referencia","Documento","Forma","Banco","Comprobante","Monto","Interés","Registró"],
+  pagosDelPeriodo().map(({p,d})=>[fecha(p.fecha),nom(d.vehiculo_id),nom(d.tercero_id),d.concepto,d.referencia,cxp(d.numero),p.metodo,p.banco,p.comprobante,Number(p.monto),Number(p.interes),quien(p.registrado_por)])];
+}
+const TRAMOS=[["Vencido",d=>d.vence&&dias(d.vence)<0],["En los próximos 30 días",d=>d.vence&&dias(d.vence)>=0&&dias(d.vence)<=30],["Más adelante",d=>d.vence&&dias(d.vence)>30],["Sin fecha límite (agréguela con «Editar»)",d=>!d.vence]];
+const porFecha=cumple=>DB.documentos.filter(d=>pendiente(d)&&cumple(d)).sort((a,b)=>(a.vence||"9999").localeCompare(b.vence||"9999")||a.numero-b.numero);
+function fechas(){
+ return["Cuándo pagar",["Cuándo","Fecha límite","Placa","Proveedor","Concepto","Referencia","Falta por pagar"],
+  TRAMOS.flatMap(([t,c])=>porFecha(c).map(d=>[t,fecha(d.vence),nom(d.vehiculo_id),nom(d.tercero_id),d.concepto,d.referencia,d.monto==null?"Falta el monto":saldo(d)]))];
+}
+const MESES=["Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"];
+function datosMeses(){
  const y=String(F.anio),m={};
- const pon=(c,mes,v)=>{const k=c.codigo+" "+c.nombre;(m[k]??=Array(12).fill(0))[mes]+=cent(v)};
- const intereses={codigo:"5.4",nombre:"Intereses de préstamos"};
+ const pon=(mes,nombre,v)=>{const x=m[mes]??={};x[nombre]=(x[nombre]||0)+cent(v)};
  for(const d of DB.documentos.filter(vivo)){const c=cat(d.cuenta_id);if(!c)continue;
-  if(c.grupo!=="Préstamos por pagar"){if(!d.saldo_inicial&&d.monto!=null&&d.fecha.startsWith(y))pon(c,+d.fecha.slice(5,7)-1,d.monto)}
-  else for(const p of pagosDe(d))if(p.fecha.startsWith(y)&&p.interes>0)pon(intereses,+p.fecha.slice(5,7)-1,p.interes)}
- const f=Object.keys(m).sort().map(k=>[k,...m[k].map(v=>v/100),m[k].reduce((s,v)=>s+v,0)/100]);
- return["Gasto por cuenta y mes "+y,["Cuenta","Ene","Feb","Mar","Abr","May","Jun","Jul","Ago","Sep","Oct","Nov","Dic","Total"],conTotal(f,1)];
+  if(c.grupo!=="Préstamos por pagar"){if(!d.saldo_inicial&&d.monto!=null&&d.fecha.startsWith(y))pon(+d.fecha.slice(5,7)-1,c.nombre,d.monto)}
+  else for(const p of pagosDe(d))if(p.fecha.startsWith(y)&&p.interes>0)pon(+p.fecha.slice(5,7)-1,"Intereses de préstamos",p.interes)}
+ return Object.keys(m).map(Number).sort((a,b)=>a-b).map(i=>[MESES[i],Object.entries(m[i]).map(([n,v])=>[n,v/100]).sort((a,b)=>b[1]-a[1])]);
 }
-function libro(){
- const f=DB.pagos.filter(p=>p.fecha>=F.desde&&p.fecha<=F.hasta).sort((a,b)=>a.fecha.localeCompare(b.fecha)).map(p=>{
-  const d=DB.documentos.find(x=>x.id===p.documento_id),v=p.anulado?0:p.monto,i=p.anulado?0:p.interes;
-  return[fecha(p.fecha),cxp(d.numero),cat(d.cuenta_id)?.codigo,nom(d.tercero_id),d.concepto+(p.anulado?" (ANULADO: "+p.motivo+")":""),p.metodo,p.banco,p.comprobante,Number(v),Number(i),quien(p.registrado_por)]});
- const t=["TOTAL","","","","","","","",suma(f,x=>x[8]),suma(f,x=>x[9]),""];
- return["Libro de pagos",["Fecha","Documento","Cuenta","Beneficiario","Concepto","Forma","Banco","Comprobante","Monto","Interés","Registró"],f.length?[...f,t]:[]];
-}
-function porVehiculo(){
- const y=String(F.anio),m={};
- for(const d of DB.documentos.filter(d=>vivo(d)&&d.vehiculo_id)){const x=m[nom(d.vehiculo_id)]??=[0,0,0],c=cat(d.cuenta_id);
-  if(!d.saldo_inicial&&c.grupo!=="Préstamos por pagar"&&d.fecha.startsWith(y))x[0]+=cent(d.monto);
-  x[1]+=cent(suma(pagosDe(d).filter(p=>p.fecha.startsWith(y)),p=>p.monto));x[2]+=cent(saldo(d))}
- const f=Object.keys(m).sort().map(k=>[k,...m[k].map(v=>v/100)]);
- return["Control por vehículo "+y,["Placa","Gasto registrado","Pagado","Por pagar"],conTotal(f,1)];
-}
+function meses(){return["Gasto por mes "+F.anio,["Mes","Tipo de gasto","Monto"],datosMeses().flatMap(([mes,l])=>l.map(([n,v])=>[mes,n,v]))]}
 function actividad(){
  const f=[];const pon=(cuando,usr,accion,d,monto)=>{if(!cuando)return;const dia=iso(new Date(cuando));if(dia>=F.desde&&dia<=F.hasta)f.push([cuando,momento(cuando),quien(usr),accion,cxp(d.numero),d.concepto,Number(monto||0)])};
  for(const d of DB.documentos){pon(d.registrado_en,d.registrado_por,"Registró el gasto",d,d.monto);pon(d.modificado_en,d.modificado_por,d.anulado?"Anuló el gasto":"Modificó el gasto (último cambio)",d,d.monto)}
  for(const p of DB.pagos){const d=DB.documentos.find(x=>x.id===p.documento_id);pon(p.registrado_en,p.registrado_por,p.anulado?"Registró un pago (luego anulado)":"Registró un pago",d,p.monto)}
  return["Actividad por usuario",["Fecha y hora","Usuario","Acción","Documento","Concepto","Monto"],f.sort((a,b)=>b[0].localeCompare(a[0])).map(r=>r.slice(1))];
 }
-function conTotal(f,desde){return f.length?[...f,["TOTAL",...f[0].slice(desde).map((_,i)=>suma(f,x=>x[i+desde]))]]:[]}
-const tabla=([tit,cab,filas],n)=>`<div class="caja"><div class="fila" style="justify-content:space-between"><h3>${tit}</h3><button data-csv="${n}">Descargar para Excel</button></div>
- ${filas.length?`<table><tr>${cab.map(c=>`<th>${c}</th>`).join("")}</tr>${filas.map(r=>`<tr class="${r[0]==="TOTAL"?"t":""}">${r.map(v=>typeof v==="number"?`<td class="n">${num(v)}</td>`:`<td>${esc(v)}</td>`).join("")}</tr>`).join("")}</table>`:"<p>Sin movimientos.</p>"}</div>`;
-const REPORTES={antiguedad,porCuenta,porVehiculo,libro,actividad};
+const REPORTES={saldos,pagos,fechas,meses,actividad};
+const nada=t=>`<div class="caja">${t}</div>`;
+const opciones=(id,ops,v)=>`<select id="${id}">${ops.map(([k,t])=>`<option value="${esc(k)}" ${k===v?"selected":""}>${esc(t)}</option>`).join("")}</select>`;
+const rango=()=>`<label>Desde<input type="date" id="desde" value="${F.desde}"></label><label>Hasta<input type="date" id="hasta" value="${F.hasta}"></label>`;
+const CUADROS={
+ saldos(){
+  const G=grupos(),total=suma(G,g=>g.total),pag=suma(G,g=>g.pagado),falta=suma(G,g=>g.falta),sm=G.reduce((s,g)=>s+g.sinMonto,0);
+  const filtros=`<label>Ver por${opciones("por",Object.entries(AGRUPAR),F.por)}</label><label>Empresa${opciones("empresa",[["","Todas"],...DB.catalogo.filter(c=>c.tipo==="empresa").map(c=>[c.id,c.nombre])],F.empresa)}</label><label>Mostrar${opciones("solo",[["todo","Todo"],["falta","Solo lo que falta"]],F.solo)}</label>`;
+  return[filtros,`<div class="res"><div class="caja">Total de gastos<b>B/. ${num(total)}</b></div><div class="caja">Ya pagado<b>B/. ${num(pag)}</b></div><div class="caja">Falta por pagar<b class="falta">B/. ${num(falta)}</b></div></div>
+   ${sm?nada(`<b class="amb">${sm} gasto(s) sin monto.</b> No están sumados; complételos con «Editar».`):""}
+   ${G.length?`<div class="caja"><table class="rep"><tr><th>${AGRUPAR[F.por]}</th><th>Total</th><th>Pagado</th><th>Falta</th></tr>
+   ${G.map(g=>{const vacio=g.sinMonto===g.docs.length,n=v=>vacio?"—":num(v);return`<tr><td><b>${esc(g.nombre)}</b><br><small>${estadoGrupo(g.pagado,g.falta,g.sinMonto)}</small></td><td class="n">${n(g.total)}</td><td class="n">${n(g.pagado)}</td><td class="n ${g.falta>0?"falta":"ok"}">${n(g.falta)}</td></tr>`}).join("")}
+   <tr class="t"><td>TOTAL</td><td class="n">${num(total)}</td><td class="n">${num(pag)}</td><td class="n">${num(falta)}</td></tr></table></div>
+   <h3>Detalle</h3>${G.map(g=>`<details class="caja"><summary><b>${esc(g.nombre)}</b> · falta B/. ${num(g.falta)}</summary>${g.docs.filter(d=>F.solo==="todo"||pendiente(d)).map(d=>`<p>${esc(d.concepto)} ${esc(d.referencia)}<br><small>${esc(nom(d.tercero_id))} · ${d.monto==null?"Falta el monto":`Total ${num(d.monto)} · Pagado ${num(pagado(d))} · <b>Falta ${num(saldo(d))}</b>`}${pagosDe(d).map(p=>`<br>✓ Pago del ${fecha(p.fecha)}: B/. ${num(p.monto)}`).join("")}</small><br><button data-ver="${d.id}">Ver o pagar</button></p>`).join("")}</details>`).join("")}`:nada("No hay gastos para mostrar.")}`];
+ },
+ pagos(){
+  const L=pagosDelPeriodo(),t=suma(L,x=>x.p.monto);
+  return[rango(),`<div class="res"><div class="caja">Pagado en estas fechas<b>B/. ${num(t)}</b><small>${L.length} pago(s)</small></div></div>${L.length?`<div class="caja"><table class="rep"><tr><th>Fecha y detalle</th><th>Monto</th></tr>${L.map(({p,d})=>`<tr><td><b>${fecha(p.fecha)}</b> · ${esc(nom(d.vehiculo_id)||nom(d.tercero_id))}<br><small>${esc(d.concepto)} ${esc(d.referencia)}<br>${esc(p.metodo)} ${esc(p.banco)} ${esc(p.comprobante)}</small></td><td class="n">${num(p.monto)}</td></tr>`).join("")}<tr class="t"><td>TOTAL</td><td class="n">${num(t)}</td></tr></table></div>`:nada("No hay pagos en estas fechas.")}`];
+ },
+ fechas(){
+  return["",TRAMOS.map(([t,c])=>{const L=porFecha(c);return L.length?`<div class="caja"><h3>${t}: B/. ${num(suma(L,d=>saldo(d)||0))}</h3><table class="rep"><tr><th>Detalle</th><th>Falta</th></tr>${L.map(d=>`<tr><td><b>${esc(nom(d.vehiculo_id)||nom(d.tercero_id))}</b>${d.vence?" · "+fecha(d.vence):""}<br><small>${esc(d.concepto)} ${esc(d.referencia)}</small></td><td class="n">${d.monto==null?"Sin monto":num(saldo(d))}<br><button data-ver="${d.id}">Ver</button></td></tr>`).join("")}</table></div>`:""}).join("")||nada("No hay nada pendiente de pago.")];
+ },
+ meses(){
+  const M=datosMeses();
+  return[`<label>Año<input type="number" id="anio" value="${F.anio}"></label>`,(M.length?M.map(([mes,l])=>`<div class="caja"><h3>${mes}: B/. ${num(suma(l,x=>x[1]))}</h3><table class="rep">${l.map(([n,v])=>`<tr><td>${esc(n)}</td><td class="n">${num(v)}</td></tr>`).join("")}</table></div>`).join(""):nada("No hay gastos registrados en ese año."))+`<small>Cuenta cada gasto en el mes de su fecha, esté pagado o no. No incluye las deudas que ya existían al empezar.</small>`];
+ },
+ actividad(){
+  const[,cab,f]=actividad();
+  return[rango(),f.length?`<div class="caja"><table class="rep"><tr><th>Quién y qué hizo</th><th>Monto</th></tr>${f.map(r=>`<tr><td><b>${esc(r[1])}</b> · ${esc(r[2])}<br><small>${esc(r[0])} · ${esc(r[3])} · ${esc(r[4])}</small></td><td class="n">${num(r[5])}</td></tr>`).join("")}</table></div>`:nada("Sin movimientos en estas fechas.")];
+ }
+};
+const EXPLICA={saldos:"Cuánto suman los gastos, cuánto se ha pagado y cuánto falta.",pagos:"El dinero que ha salido entre dos fechas.",fechas:"Lo pendiente, ordenado por fecha límite.",meses:"En qué se ha gastado cada mes.",actividad:"Quién registró o cambió cada cosa."};
 
 /* ---------- pantallas ---------- */
 const lineaAviso=([n,t,d])=>`<div class="caja fila" style="justify-content:space-between"><div style="min-width:0"><b class="${n===1?"rojo":n===2?"amb":""}">${esc(t)}</b><br>${esc([nom(d.empresa_id),nom(d.vehiculo_id),d.referencia||d.concepto].filter(Boolean).join(" · "))}</div><div>${!pendiente(d)?"Pagado":d.monto==null?"Sin monto":"B/. "+num(saldo(d))}</div></div>`;
@@ -167,8 +212,9 @@ const PANTALLAS={
   return`<div class="fila" style="margin-bottom:10px">${captura()?`<button class="p" data-nuevo>Registrar gasto</button>`:""}<input id="q" placeholder="Buscar placa, póliza, cuenta, proveedor…" value="${esc(F.q)}" style="flex:1 1 200px">
    <select id="estado">${[["pend","Pendientes"],["pag","Pagados"],["todos","Todos"]].map(([v,t])=>`<option value="${v}" ${F.estado===v?"selected":""}>${t}</option>`).join("")}</select></div><div id="lista">${lista()}</div>`},
  reportes(){
-  return`<div class="caja fila"><label>Año del gasto<input type="number" id="anio" value="${F.anio}"></label><label>Movimientos desde<input type="date" id="desde" value="${F.desde}"></label><label>hasta<input type="date" id="hasta" value="${F.hasta}"></label></div>
-  ${Object.entries(REPORTES).map(([n,f])=>tabla(f(),n)).join("")}<small>El gasto por cuenta se toma por la fecha del documento. No incluye saldos iniciales ni el capital de los préstamos, solo sus intereses.</small>`},
+  const[filtros,cuerpo]=CUADROS[F.rep]();
+  return`<div class="fila" style="margin-bottom:10px">${Object.entries(VISTAS).map(([k,t])=>`<button data-rep="${k}" class="${k===F.rep?"p":""}">${t}</button>`).join("")}</div>
+  <p>${EXPLICA[F.rep]}</p><div class="caja fila">${filtros}<button data-csv="${F.rep}">Descargar para Excel</button></div>${cuerpo}`},
  catalogos(){
   return Object.entries(TIPOS).map(([t,tit])=>`<div class="caja"><h3>${tit}</h3><table>${DB.catalogo.filter(c=>c.tipo===t).sort((a,b)=>(a.codigo||a.nombre).localeCompare(b.codigo||b.nombre)).map(c=>`<tr><td>${esc(c.codigo||"")}</td><td>${esc(c.nombre)}<br><small>${esc(c.grupo||"")}${c.tipo==="cuenta"?" · "+esc(PLANTILLAS[c.plantilla]?.t):""}${c.alerta?" · avisa cada mes":""}${c.activo?"":" · inactivo"}</small></td><td class="n">${esAdmin()?`<button data-cat="${c.id}">Editar</button>`:""}</td></tr>`).join("")}</table>${(t==="cuenta"?esAdmin():captura())?`<button data-catnuevo="${t}">Agregar</button>`:""}</div>`).join("")},
  admin(){
@@ -426,6 +472,7 @@ function formClave(){
 document.addEventListener("click",async e=>{
  const b=e.target.closest("button");if(!b)return;const x=b.dataset,doc=id=>DB.documentos.find(d=>d.id===id);
  if(x.v){vista=x.v;pintar()}
+ else if(x.rep){F.rep=x.rep;pintar()}
  else if("cerrar"in x)$("#dlg").close();
  else if("nuevo"in x)formDoc();
  else if(x.editar)formDoc(doc(x.editar));
@@ -448,7 +495,7 @@ document.addEventListener("click",async e=>{
 document.addEventListener("input",e=>{if(e.target.id==="q"){F.q=e.target.value;$("#lista").innerHTML=lista()}});
 document.addEventListener("change",async e=>{
  const t=e.target;
- if(["estado","anio","desde","hasta"].includes(t.id)){F[t.id]=t.value;pintar()}
+ if(["estado","anio","desde","hasta","por","empresa","solo"].includes(t.id)){F[t.id]=t.value;pintar()}
  if(t.id==="importar"&&esAdmin()){const n=JSON.parse(await t.files[0].text()),d=leer();d.catalogo=n.catalogo;d.documentos=n.documentos;d.pagos=[];escribir(d);await cargar();pintar()}
 });
 
